@@ -3,41 +3,41 @@ let currentSteps = [];
 let currentStepIdx = 0;
 let activeDb = null;
 
-// Khởi tạo SQL.js WASM
+// Initialize SQL.js WASM
 initSqlJs({
     locateFile: file => `https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/${file}`
 }).then(SQL => {
     SQL_ENGINE = SQL;
 }).catch(err => {
-    showError("Không thể tải SQLite WASM: " + err.message);
+    showError("Failed to load SQLite WASM: " + err.message);
 });
 
-// Dữ liệu 3 kịch bản mẫu chạy ngay không cần API Key
+// 3 Built-in Instant Presets (Zero API Key Required)
 const PRESETS = {
     1: {
         schema: `CREATE TABLE users (id INT PRIMARY KEY, name TEXT);\nCREATE TABLE orders (id INT PRIMARY KEY, user_id INT, amount INT);\nCREATE TABLE payments (id INT PRIMARY KEY, user_id INT, paid INT);`,
         buggy: `SELECT u.name, SUM(o.amount) AS total_order, SUM(p.paid) AS total_paid\nFROM users u\nLEFT JOIN orders o ON u.id = o.user_id\nLEFT JOIN payments p ON u.id = p.user_id\nGROUP BY u.id, u.name;`,
         cachedResult: {
-            seed_sql: `INSERT INTO users VALUES (1, 'An'), (2, 'Bình');\nINSERT INTO orders VALUES (10, 1, 100), (11, 1, 200), (12, 2, 150);\nINSERT INTO payments VALUES (100, 1, 50), (101, 1, 50);`,
-            bug_diagnosis: "Lỗi nhân bản dòng (Cartesian Fan-out): User 'An' có 2 đơn hàng và 2 thanh toán độc lập. Khi LEFT JOIN cả hai bảng cùng lúc theo user_id, SQL tạo ra 2 x 2 = 4 dòng tổ hợp, làm tổng tiền đơn hàng bị nhân đôi (600 thay vì 300) và tiền thanh toán cũng bị nhân đôi (200 thay vì 100).",
+            seed_sql: `INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob');\nINSERT INTO orders VALUES (10, 1, 100), (11, 1, 200), (12, 2, 150);\nINSERT INTO payments VALUES (100, 1, 50), (101, 1, 50);`,
+            bug_diagnosis: "Cartesian Fan-Out Bug: User 'Alice' has 2 independent orders and 2 independent payments. Chaining two LEFT JOINs directly on user_id creates a 2 x 2 = 4-row cross-multiplication, doubling both total_order (600 instead of 300) and total_paid (200 instead of 100).",
             fixed_sql: `SELECT u.name,\n  COALESCE(o.total_order, 0) AS total_order,\n  COALESCE(p.total_paid, 0) AS total_paid\nFROM users u\nLEFT JOIN (SELECT user_id, SUM(amount) AS total_order FROM orders GROUP BY user_id) o ON u.id = o.user_id\nLEFT JOIN (SELECT user_id, SUM(paid) AS total_paid FROM payments GROUP BY user_id) p ON u.id = p.user_id;`,
             execution_steps: [
                 {
-                    step_title: "1. Kết nối bảng orders",
+                    step_title: "1. Join users with orders",
                     clause: "LEFT JOIN orders",
-                    explanation: "User 'An' (id=1) khớp với 2 đơn hàng nên tách thành 2 dòng.",
+                    explanation: "Alice (id=1) matches 2 order records, expanding her representation to 2 rows.",
                     preview_sql: "SELECT u.name, o.id AS order_id, o.amount FROM users u LEFT JOIN orders o ON u.id = o.user_id;"
                 },
                 {
-                    step_title: "2. Tiếp tục nối bảng payments (Điểm sinh lỗi)",
+                    step_title: "2. Chain second LEFT JOIN with payments (Fan-Out Point)",
                     clause: "LEFT JOIN payments",
-                    explanation: "Mỗi dòng đơn hàng của 'An' lại nhân chéo với 2 dòng thanh toán -> phình thành 4 dòng trùng lặp!",
+                    explanation: "Each of Alice's 2 order rows multiplies with her 2 payment rows, inflating the intermediate set to 4 duplicated rows.",
                     preview_sql: "SELECT u.name, o.amount, p.paid FROM users u LEFT JOIN orders o ON u.id = o.user_id LEFT JOIN payments p ON u.id = p.user_id;"
                 },
                 {
-                    step_title: "3. Gom nhóm tính tổng sai lệch",
+                    step_title: "3. Aggregate over duplicated rows",
                     clause: "GROUP BY u.id",
-                    explanation: "Hàm SUM() cộng toàn bộ các dòng đã bị nhân bản, khiến kết quả của 'An' tăng gấp đôi.",
+                    explanation: "SUM() aggregates across the multiplied rows, artificially doubling Alice's totals.",
                     preview_sql: "SELECT u.name, SUM(o.amount) AS total_order, SUM(p.paid) AS total_paid FROM users u LEFT JOIN orders o ON u.id = o.user_id LEFT JOIN payments p ON u.id = p.user_id GROUP BY u.id, u.name;"
                 }
             ]
@@ -47,20 +47,20 @@ const PRESETS = {
         schema: `CREATE TABLE employees (id INT, name TEXT, manager_id INT);`,
         buggy: `SELECT name FROM employees\nWHERE id NOT IN (SELECT manager_id FROM employees);`,
         cachedResult: {
-            seed_sql: `INSERT INTO employees VALUES (1, 'Hùng (CEO)', NULL), (2, 'Lan (Lead)', 1), (3, 'Minh (Dev)', 2);`,
-            bug_diagnosis: "Bẫy logic 3 giá trị (TRUE / FALSE / UNKNOWN) của SQL: Cột manager_id chứa giá trị NULL (của CEO Hùng). Trong SQL, biểu thức `id NOT IN (1, 2, NULL)` tương đương `id != 1 AND id != 2 AND id != NULL`, luôn trả về UNKNOWN, khiến truy vấn trả về 0 dòng thay vì trả về 'Minh (Dev)'.",
+            seed_sql: `INSERT INTO employees VALUES (1, 'Sarah (CEO)', NULL), (2, 'David (Lead)', 1), (3, 'Emma (Dev)', 2);`,
+            bug_diagnosis: "Three-Valued Logic Trap (TRUE / FALSE / UNKNOWN): The manager_id column contains a NULL value (for CEO Sarah). In SQL, `id NOT IN (1, 2, NULL)` evaluates to `id != 1 AND id != 2 AND id != NULL`, which always yields UNKNOWN—returning 0 rows instead of 'Emma (Dev)'.",
             fixed_sql: `SELECT name FROM employees\nWHERE id NOT IN (SELECT manager_id FROM employees WHERE manager_id IS NOT NULL);`,
             execution_steps: [
                 {
-                    step_title: "1. Tập danh sách manager_id trong subquery",
+                    step_title: "1. Inspect raw subquery result set",
                     clause: "Subquery SELECT manager_id",
-                    explanation: "Subquery trả về tập giá trị {NULL, 1, 2}. Sự xuất hiện của NULL sẽ làm hỏng phép so sánh NOT IN.",
+                    explanation: "The subquery returns {NULL, 1, 2}. That single NULL poisons the entire NOT IN comparison.",
                     preview_sql: "SELECT DISTINCT manager_id FROM employees;"
                 },
                 {
-                    step_title: "2. Lọc bỏ NULL trước khi so sánh",
+                    step_title: "2. Filter out NULLs before comparison",
                     clause: "WHERE manager_id IS NOT NULL",
-                    explanation: "Khi loại bỏ NULL, tập quản lý chỉ còn {1, 2}, giúp SQL xác định chính xác nhân viên id=3 không quản lý ai.",
+                    explanation: "Excluding NULL narrows the manager set to {1, 2}, allowing SQL to accurately identify Emma (id=3) as a non-manager.",
                     preview_sql: "SELECT name FROM employees WHERE id NOT IN (SELECT manager_id FROM employees WHERE manager_id IS NOT NULL);"
                 }
             ]
@@ -71,19 +71,19 @@ const PRESETS = {
         buggy: `SELECT category, SUM(amount) AS revenue\nFROM sales\nWHERE amount > 100\nGROUP BY category\nHAVING SUM(amount) > 300;`,
         cachedResult: {
             seed_sql: `INSERT INTO sales VALUES (1, 'Laptop', 250), (2, 'Laptop', 90), (3, 'Phone', 400);`,
-            bug_diagnosis: "Lọc sớm sai tầng dữ liệu: Mệnh đề `WHERE amount > 100` đã loại bỏ giao dịch Laptop trị giá 90 trước khi gom nhóm. Do đó tổng doanh thu Laptop chỉ còn 250 (< 300) và bị loại oan khỏi báo cáo, dù thực tế tổng của nó là 340.",
+            bug_diagnosis: "Premature Row-Level Filtering: `WHERE amount > 100` discards the $90 Laptop order before grouping occurs. As a result, Laptop's summed revenue drops to 250 (< 300) and gets excluded, even though its true total revenue is 340.",
             fixed_sql: `SELECT category, SUM(amount) AS revenue\nFROM sales\nGROUP BY category\nHAVING SUM(amount) > 300;`,
             execution_steps: [
                 {
-                    step_title: "1. Dữ liệu thô ban đầu",
+                    step_title: "1. Raw base table",
                     clause: "FROM sales",
-                    explanation: "Laptop có 2 đơn (250 và 90), tổng thực tế là 340.",
+                    explanation: "Laptop has two orders (250 and 90), totaling 340.",
                     preview_sql: "SELECT * FROM sales;"
                 },
                 {
-                    step_title: "2. Tác động của WHERE amount > 100",
-                    clause: "WHERE",
-                    explanation: "Đơn hàng 90 của Laptop bị xóa sổ ngay từ vòng gửi xe trước khi kịp tính tổng.",
+                    step_title: "2. Row elimination by WHERE clause",
+                    clause: "WHERE amount > 100",
+                    explanation: "The $90 Laptop order is dropped before GROUP BY can aggregate it.",
                     preview_sql: "SELECT * FROM sales WHERE amount > 100;"
                 }
             ]
@@ -93,12 +93,12 @@ const PRESETS = {
 
 let activePresetCache = null;
 
-// Khôi phục API Key từ localStorage
+// Persist API Key in localStorage
 const apiKeyInput = document.getElementById('apiKey');
 apiKeyInput.value = localStorage.getItem('gemini_api_key') || '';
 apiKeyInput.addEventListener('input', () => {
     localStorage.setItem('gemini_api_key', apiKeyInput.value.trim());
-    activePresetCache = null; // Xóa cache nếu người dùng tự chỉnh sửa
+    activePresetCache = null;
 });
 
 document.getElementById('schemaSql').addEventListener('input', () => activePresetCache = null);
@@ -107,7 +107,7 @@ document.getElementById('buggySql').addEventListener('input', () => activePreset
 document.getElementById('toggleKeyBtn').addEventListener('click', (e) => {
     const isPass = apiKeyInput.type === 'password';
     apiKeyInput.type = isPass ? 'text' : 'password';
-    e.target.textContent = isPass ? 'Ẩn key' : 'Hiện key';
+    e.target.textContent = isPass ? 'Hide key' : 'Show key';
 });
 
 function loadPreset(id) {
@@ -125,51 +125,50 @@ document.getElementById('runBtn').addEventListener('click', async () => {
     const apiKey = apiKeyInput.value.trim();
 
     if (!schema || !buggy) {
-        showError("Vui lòng nhập đầy đủ SQL Schema và Buggy Query (hoặc chọn 1 Kịch bản mẫu).");
+        showError("Please enter both SQL Schema and Buggy Query (or select one of the Instant Presets).");
         return;
     }
 
-    // Nếu đang dùng preset chưa sửa đổi và không nhập API key -> chạy cache ngay
     if (activePresetCache && !apiKey) {
         executePipeline(schema, buggy, activePresetCache);
         return;
     }
 
     if (!apiKey) {
-        showError("Vui lòng nhập Gemini API Key để phân tích câu truy vấn tùy chỉnh, hoặc bấm chọn 1 trong 3 Kịch bản mẫu ở trên.");
+        showError("Please enter your Gemini API Key to debug custom queries, or click one of the 3 Instant Presets above.");
         return;
     }
 
     const btn = document.getElementById('runBtn');
     btn.disabled = true;
-    btn.textContent = "Đang gọi Gemini AI & chạy SQLite...";
+    btn.textContent = "Analyzing with Gemini & Running SQLite...";
     hideError();
 
     try {
         const aiData = await callGeminiAPI(apiKey, schema, buggy);
         executePipeline(schema, buggy, aiData);
     } catch (err) {
-        showError("Lỗi gọi Gemini API:\n" + err.message);
+        showError("Gemini API Error:\n" + err.message);
     } finally {
         btn.disabled = false;
-        btn.textContent = "Phân tích & Chạy mô phỏng";
+        btn.textContent = "Debug & Visualize Query";
     }
 });
 
 async function callGeminiAPI(apiKey, schema, buggy) {
     const model = document.getElementById('modelSelect').value;
-    const systemInstruction = `Bạn là chuyên gia SQL Debugger. Nhiệm vụ của bạn là nhận SQL Schema và một câu SQL Query có thể chứa lỗi logic, hiệu năng hoặc bẫy dữ liệu biên, sau đó trả về một đối tượng JSON chuẩn xác 100% cú pháp SQLite.
-Cấu trúc JSON bắt buộc:
+    const systemInstruction = `You are an expert SQL Debugger. Given a SQLite-compatible CREATE TABLE schema and a potentially buggy SQL query, synthesize adversarial edge-case data that exposes silent logic flaws and return a strict JSON object.
+Required JSON schema:
 {
-  "seed_sql": "Các câu lệnh INSERT INTO chuẩn SQLite tạo 4-8 dòng dữ liệu mẫu cố tình chứa edge-cases (NULL, trùng lặp, bản ghi mồ côi) để làm lộ rõ lỗi của query gốc.",
-  "bug_diagnosis": "Giải thích ngắn gọn, rõ ràng bằng tiếng Việt nguyên nhân sai logic.",
-  "fixed_sql": "Câu lệnh SELECT chuẩn cú pháp SQLite đã sửa hoàn chỉnh.",
+  "seed_sql": "Valid SQLite INSERT INTO statements creating 4-8 rows with tricky edge cases (NULLs, duplicate keys, orphaned rows) that expose the flaw in the original query.",
+  "bug_diagnosis": "Clear, concise explanation in English of why the original query fails logically.",
+  "fixed_sql": "Valid SQLite SELECT query that resolves the bug.",
   "execution_steps": [
     {
-      "step_title": "Tên bước (VD: 1. Sau khi LEFT JOIN)",
-      "clause": "Mệnh đề SQL tương ứng",
-      "explanation": "Giải thích ngắn gọn dữ liệu đã biến đổi thế nào ở bước này",
-      "preview_sql": "Một câu SELECT hợp lệ chạy được trên SQLite để hiển thị bảng dữ liệu trung gian ở bước này"
+      "step_title": "Step name (e.g., 1. After LEFT JOIN)",
+      "clause": "SQL clause",
+      "explanation": "Brief explanation of how the intermediate dataset transforms at this step.",
+      "preview_sql": "A valid SQLite SELECT query that materializes the intermediate table state for this step."
     }
   ]
 }`;
@@ -200,7 +199,7 @@ Cấu trúc JSON bắt buộc:
 
 function executePipeline(schema, buggy, aiData) {
     if (!SQL_ENGINE) {
-        showError("SQLite WASM chưa sẵn sàng, vui lòng tải lại trang.");
+        showError("SQLite WASM is still loading. Please try again in a moment.");
         return;
     }
     hideError();
@@ -209,15 +208,15 @@ function executePipeline(schema, buggy, aiData) {
         if (activeDb) activeDb.close();
         activeDb = new SQL_ENGINE.Database();
 
-        // 1. Tạo bảng & nạp dữ liệu biên
+        // 1. Create tables & inject adversarial seed data
         activeDb.run(schema);
         activeDb.run(aiData.seed_sql);
 
-        // 2. Thực thi cả 2 câu query
+        // 2. Execute both original and fixed queries
         const origRes = activeDb.exec(buggy);
         const fixedRes = activeDb.exec(aiData.fixed_sql);
 
-        // 3. Hiển thị UI
+        // 3. Render Dashboard UI
         document.getElementById('emptyState').classList.add('hidden');
         document.getElementById('dashboard').classList.remove('hidden');
 
@@ -227,12 +226,12 @@ function executePipeline(schema, buggy, aiData) {
 
         renderDiffTables(origRes[0], fixedRes[0]);
 
-        // 4. Khởi tạo Stepper
+        // 4. Initialize Stepper
         currentSteps = aiData.execution_steps || [];
         currentStepIdx = 0;
         renderCurrentStep();
     } catch (sqlErr) {
-        showError("Lỗi thực thi SQLite WASM:\n" + sqlErr.message + "\n\n(Gợi ý: Kiểm tra lại cú pháp SQLite của Schema/Query hoặc dữ liệu Seed của AI)");
+        showError("SQLite WASM Execution Error:\n" + sqlErr.message + "\n\n(Tip: Ensure your Schema and Query use valid SQLite syntax.)");
     }
 }
 
@@ -244,8 +243,8 @@ function renderDiffTables(origObj, fixedObj) {
         (origObj?.values || []).map(row => JSON.stringify(row))
     );
 
-    document.getElementById('origRowCount').textContent = `${origObj?.values?.length || 0} dòng`;
-    document.getElementById('fixedRowCount').textContent = `${fixedObj?.values?.length || 0} dòng`;
+    document.getElementById('origRowCount').textContent = `${origObj?.values?.length || 0} rows`;
+    document.getElementById('fixedRowCount').textContent = `${fixedObj?.values?.length || 0} rows`;
 
     document.getElementById('origTableWrap').innerHTML = buildHtmlTable(origObj, row =>
         !fixedRowStrings.has(JSON.stringify(row)) ? 'row-diff-bad' : ''
@@ -257,7 +256,7 @@ function renderDiffTables(origObj, fixedObj) {
 
 function buildHtmlTable(resObj, rowClassFn = () => '') {
     if (!resObj || !resObj.columns) {
-        return `<div class="p-3 text-xs text-slate-500 italic bg-slate-950 rounded border border-slate-800">Truy vấn trả về 0 dòng dữ liệu (Empty Result Set).</div>`;
+        return `<div class="p-3 text-xs text-slate-500 italic bg-slate-950 rounded border border-slate-800">Query returned 0 rows (Empty Result Set).</div>`;
     }
     const headers = resObj.columns.map(c => `<th>${escapeHtml(c)}</th>`).join('');
     const rows = resObj.values.map(row => {
@@ -281,7 +280,7 @@ function renderCurrentStep() {
 
     if (!currentSteps.length) {
         indicator.textContent = "0 / 0";
-        wrap.innerHTML = `<p class="text-xs text-slate-500">Không có dữ liệu từng bước.</p>`;
+        wrap.innerHTML = `<p class="text-xs text-slate-500">No intermediate steps available.</p>`;
         return;
     }
 
@@ -295,7 +294,7 @@ function renderCurrentStep() {
         const stepRes = activeDb.exec(step.preview_sql);
         previewHtml = buildHtmlTable(stepRes[0]);
     } catch (e) {
-        previewHtml = `<div class="p-2 text-xs text-rose-400 font-mono">Không chạy được preview_sql: ${escapeHtml(e.message)}</div>`;
+        previewHtml = `<div class="p-2 text-xs text-rose-400 font-mono">Could not execute preview_sql: ${escapeHtml(e.message)}</div>`;
     }
 
     wrap.innerHTML = `
@@ -321,7 +320,7 @@ document.getElementById('nextStepBtn').addEventListener('click', () => {
 document.getElementById('copyFixedBtn').addEventListener('click', (e) => {
     const text = document.getElementById('fixedSqlCode').textContent;
     navigator.clipboard.writeText(text);
-    e.target.textContent = "Đã copy!";
+    e.target.textContent = "Copied!";
     setTimeout(() => e.target.textContent = "Copy Fixed SQL", 1500);
 });
 
