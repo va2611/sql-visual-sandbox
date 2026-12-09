@@ -1,337 +1,159 @@
-let SQL_ENGINE = null;
-let currentSteps = [];
-let currentStepIdx = 0;
-let activeDb = null;
-
-// Initialize SQL.js WASM
-initSqlJs({
-    locateFile: file => `https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/${file}`
-}).then(SQL => {
-    SQL_ENGINE = SQL;
-}).catch(err => {
-    showError("Failed to load SQLite WASM: " + err.message);
-});
-
-// 3 Built-in Instant Presets (Zero API Key Required)
-const PRESETS = {
-    1: {
-        schema: `CREATE TABLE users (id INT PRIMARY KEY, name TEXT);\nCREATE TABLE orders (id INT PRIMARY KEY, user_id INT, amount INT);\nCREATE TABLE payments (id INT PRIMARY KEY, user_id INT, paid INT);`,
-        buggy: `SELECT u.name, SUM(o.amount) AS total_order, SUM(p.paid) AS total_paid\nFROM users u\nLEFT JOIN orders o ON u.id = o.user_id\nLEFT JOIN payments p ON u.id = p.user_id\nGROUP BY u.id, u.name;`,
-        cachedResult: {
-            seed_sql: `INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob');\nINSERT INTO orders VALUES (10, 1, 100), (11, 1, 200), (12, 2, 150);\nINSERT INTO payments VALUES (100, 1, 50), (101, 1, 50);`,
-            bug_diagnosis: "Cartesian Fan-Out Bug: User 'Alice' has 2 independent orders and 2 independent payments. Chaining two LEFT JOINs directly on user_id creates a 2 x 2 = 4-row cross-multiplication, doubling both total_order (600 instead of 300) and total_paid (200 instead of 100).",
-            fixed_sql: `SELECT u.name,\n  COALESCE(o.total_order, 0) AS total_order,\n  COALESCE(p.total_paid, 0) AS total_paid\nFROM users u\nLEFT JOIN (SELECT user_id, SUM(amount) AS total_order FROM orders GROUP BY user_id) o ON u.id = o.user_id\nLEFT JOIN (SELECT user_id, SUM(paid) AS total_paid FROM payments GROUP BY user_id) p ON u.id = p.user_id;`,
-            execution_steps: [
-                {
-                    step_title: "1. Join users with orders",
-                    clause: "LEFT JOIN orders",
-                    explanation: "Alice (id=1) matches 2 order records, expanding her representation to 2 rows.",
-                    preview_sql: "SELECT u.name, o.id AS order_id, o.amount FROM users u LEFT JOIN orders o ON u.id = o.user_id;"
-                },
-                {
-                    step_title: "2. Chain second LEFT JOIN with payments (Fan-Out Point)",
-                    clause: "LEFT JOIN payments",
-                    explanation: "Each of Alice's 2 order rows multiplies with her 2 payment rows, inflating the intermediate set to 4 duplicated rows.",
-                    preview_sql: "SELECT u.name, o.amount, p.paid FROM users u LEFT JOIN orders o ON u.id = o.user_id LEFT JOIN payments p ON u.id = p.user_id;"
-                },
-                {
-                    step_title: "3. Aggregate over duplicated rows",
-                    clause: "GROUP BY u.id",
-                    explanation: "SUM() aggregates across the multiplied rows, artificially doubling Alice's totals.",
-                    preview_sql: "SELECT u.name, SUM(o.amount) AS total_order, SUM(p.paid) AS total_paid FROM users u LEFT JOIN orders o ON u.id = o.user_id LEFT JOIN payments p ON u.id = p.user_id GROUP BY u.id, u.name;"
-                }
-            ]
-        }
-    },
-    2: {
-        schema: `CREATE TABLE employees (id INT, name TEXT, manager_id INT);`,
-        buggy: `SELECT name FROM employees\nWHERE id NOT IN (SELECT manager_id FROM employees);`,
-        cachedResult: {
-            seed_sql: `INSERT INTO employees VALUES (1, 'Sarah (CEO)', NULL), (2, 'David (Lead)', 1), (3, 'Emma (Dev)', 2);`,
-            bug_diagnosis: "Three-Valued Logic Trap (TRUE / FALSE / UNKNOWN): The manager_id column contains a NULL value (for CEO Sarah). In SQL, `id NOT IN (1, 2, NULL)` evaluates to `id != 1 AND id != 2 AND id != NULL`, which always yields UNKNOWN—returning 0 rows instead of 'Emma (Dev)'.",
-            fixed_sql: `SELECT name FROM employees\nWHERE id NOT IN (SELECT manager_id FROM employees WHERE manager_id IS NOT NULL);`,
-            execution_steps: [
-                {
-                    step_title: "1. Inspect raw subquery result set",
-                    clause: "Subquery SELECT manager_id",
-                    explanation: "The subquery returns {NULL, 1, 2}. That single NULL poisons the entire NOT IN comparison.",
-                    preview_sql: "SELECT DISTINCT manager_id FROM employees;"
-                },
-                {
-                    step_title: "2. Filter out NULLs before comparison",
-                    clause: "WHERE manager_id IS NOT NULL",
-                    explanation: "Excluding NULL narrows the manager set to {1, 2}, allowing SQL to accurately identify Emma (id=3) as a non-manager.",
-                    preview_sql: "SELECT name FROM employees WHERE id NOT IN (SELECT manager_id FROM employees WHERE manager_id IS NOT NULL);"
-                }
-            ]
-        }
-    },
-    3: {
-        schema: `CREATE TABLE sales (id INT, category TEXT, amount INT);`,
-        buggy: `SELECT category, SUM(amount) AS revenue\nFROM sales\nWHERE amount > 100\nGROUP BY category\nHAVING SUM(amount) > 300;`,
-        cachedResult: {
-            seed_sql: `INSERT INTO sales VALUES (1, 'Laptop', 250), (2, 'Laptop', 90), (3, 'Phone', 400);`,
-            bug_diagnosis: "Premature Row-Level Filtering: `WHERE amount > 100` discards the $90 Laptop order before grouping occurs. As a result, Laptop's summed revenue drops to 250 (< 300) and gets excluded, even though its true total revenue is 340.",
-            fixed_sql: `SELECT category, SUM(amount) AS revenue\nFROM sales\nGROUP BY category\nHAVING SUM(amount) > 300;`,
-            execution_steps: [
-                {
-                    step_title: "1. Raw base table",
-                    clause: "FROM sales",
-                    explanation: "Laptop has two orders (250 and 90), totaling 340.",
-                    preview_sql: "SELECT * FROM sales;"
-                },
-                {
-                    step_title: "2. Row elimination by WHERE clause",
-                    clause: "WHERE amount > 100",
-                    explanation: "The $90 Laptop order is dropped before GROUP BY can aggregate it.",
-                    preview_sql: "SELECT * FROM sales WHERE amount > 100;"
-                }
-            ]
-        }
-    }
-};
-
-let activePresetCache = null;
-
-// Persist API Key in localStorage
-const apiKeyInput = document.getElementById('apiKey');
-apiKeyInput.value = localStorage.getItem('gemini_api_key') || '';
-apiKeyInput.addEventListener('input', () => {
-    localStorage.setItem('gemini_api_key', apiKeyInput.value.trim());
-    activePresetCache = null;
-});
-
-document.getElementById('schemaSql').addEventListener('input', () => activePresetCache = null);
-document.getElementById('buggySql').addEventListener('input', () => activePresetCache = null);
-
-document.getElementById('toggleKeyBtn').addEventListener('click', (e) => {
-    const isPass = apiKeyInput.type === 'password';
-    apiKeyInput.type = isPass ? 'text' : 'password';
-    e.target.textContent = isPass ? 'Hide key' : 'Show key';
-});
-
-function loadPreset(id) {
-    const p = PRESETS[id];
-    if (!p) return;
-    document.getElementById('schemaSql').value = p.schema;
-    document.getElementById('buggySql').value = p.buggy;
-    activePresetCache = p.cachedResult;
-    executePipeline(p.schema, p.buggy, p.cachedResult);
-}
-
-document.getElementById('runBtn').addEventListener('click', async () => {
-    const schema = document.getElementById('schemaSql').value.trim();
-    const buggy = document.getElementById('buggySql').value.trim();
-    const apiKey = apiKeyInput.value.trim();
-
-    if (!schema || !buggy) {
-        showError("Please enter both SQL Schema and Buggy Query (or select one of the Instant Presets).");
-        return;
-    }
-
-    if (activePresetCache && !apiKey) {
-        executePipeline(schema, buggy, activePresetCache);
-        return;
-    }
-
-    if (!apiKey) {
-        showError("Please enter your Gemini API Key to debug custom queries, or click one of the 3 Instant Presets above.");
-        return;
-    }
-
-    const btn = document.getElementById('runBtn');
-    btn.disabled = true;
-    btn.textContent = "Analyzing with Gemini & Running SQLite...";
-    hideError();
-
-    try {
-        const aiData = await callGeminiAPI(apiKey, schema, buggy);
-        executePipeline(schema, buggy, aiData);
-    } catch (err) {
-        showError("Gemini API Error:\n" + err.message);
-    } finally {
-        btn.disabled = false;
-        btn.textContent = "Debug & Visualize Query";
-    }
-});
-
-async function callGeminiAPI(apiKey, schema, buggy) {
-    const model = document.getElementById('modelSelect').value;
-    const systemInstruction = `You are an expert SQL Debugger. Given a SQLite-compatible CREATE TABLE schema and a potentially buggy SQL query, synthesize adversarial edge-case data that exposes silent logic flaws and return a strict JSON object.
-Required JSON schema:
-{
-  "seed_sql": "Valid SQLite INSERT INTO statements creating 4-8 rows with tricky edge cases (NULLs, duplicate keys, orphaned rows) that expose the flaw in the original query.",
-  "bug_diagnosis": "Clear, concise explanation in English of why the original query fails logically.",
-  "fixed_sql": "Valid SQLite SELECT query that resolves the bug.",
-  "execution_steps": [
-    {
-      "step_title": "Step name (e.g., 1. After LEFT JOIN)",
-      "clause": "SQL clause",
-      "explanation": "Brief explanation of how the intermediate dataset transforms at this step.",
-      "preview_sql": "A valid SQLite SELECT query that materializes the intermediate table state for this step."
-    }
-  ]
-}`;
-
-    const userPrompt = `Schema:\n${schema}\n\nBuggy Query:\n${buggy}`;
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
-    const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            systemInstruction: { parts: [{ text: systemInstruction }] },
-            contents: [{ parts: [{ text: userPrompt }] }],
-            generationConfig: {
-                responseMimeType: "application/json",
-                temperature: 0.2
-            }
-        })
-    });
-
-    const json = await res.json();
-    if (!res.ok) {
-        throw new Error(json.error?.message || `HTTP ${res.status}`);
-    }
-    const rawText = json.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
-    return JSON.parse(rawText);
-}
-
-function executePipeline(schema, buggy, aiData) {
-    if (!SQL_ENGINE) {
-        showError("SQLite WASM is still loading. Please try again in a moment.");
-        return;
-    }
-    hideError();
-
-    try {
-        if (activeDb) activeDb.close();
-        activeDb = new SQL_ENGINE.Database();
-
-        // 1. Create tables & inject adversarial seed data
-        activeDb.run(schema);
-        activeDb.run(aiData.seed_sql);
-
-        // 2. Execute both original and fixed queries
-        const origRes = activeDb.exec(buggy);
-        const fixedRes = activeDb.exec(aiData.fixed_sql);
-
-        // 3. Render Dashboard UI
-        document.getElementById('emptyState').classList.add('hidden');
-        document.getElementById('dashboard').classList.remove('hidden');
-
-        document.getElementById('diagnosisText').textContent = aiData.bug_diagnosis;
-        document.getElementById('fixedSqlCode').textContent = aiData.fixed_sql;
-        document.getElementById('seedSqlCode').textContent = aiData.seed_sql;
-
-        renderDiffTables(origRes[0], fixedRes[0]);
-
-        // 4. Initialize Stepper
-        currentSteps = aiData.execution_steps || [];
-        currentStepIdx = 0;
-        renderCurrentStep();
-    } catch (sqlErr) {
-        showError("SQLite WASM Execution Error:\n" + sqlErr.message + "\n\n(Tip: Ensure your Schema and Query use valid SQLite syntax.)");
-    }
-}
-
-function renderDiffTables(origObj, fixedObj) {
-    const fixedRowStrings = new Set(
-        (fixedObj?.values || []).map(row => JSON.stringify(row))
-    );
-    const origRowStrings = new Set(
-        (origObj?.values || []).map(row => JSON.stringify(row))
-    );
-
-    document.getElementById('origRowCount').textContent = `${origObj?.values?.length || 0} rows`;
-    document.getElementById('fixedRowCount').textContent = `${fixedObj?.values?.length || 0} rows`;
-
-    document.getElementById('origTableWrap').innerHTML = buildHtmlTable(origObj, row =>
-        !fixedRowStrings.has(JSON.stringify(row)) ? 'row-diff-bad' : ''
-    );
-    document.getElementById('fixedTableWrap').innerHTML = buildHtmlTable(fixedObj, row =>
-        !origRowStrings.has(JSON.stringify(row)) ? 'row-diff-good' : ''
-    );
-}
-
-function buildHtmlTable(resObj, rowClassFn = () => '') {
-    if (!resObj || !resObj.columns) {
-        return `<div class="p-3 text-xs text-slate-500 italic bg-slate-950 rounded border border-slate-800">Query returned 0 rows (Empty Result Set).</div>`;
-    }
-    const headers = resObj.columns.map(c => `<th>${escapeHtml(c)}</th>`).join('');
-    const rows = resObj.values.map(row => {
-        const cls = rowClassFn(row);
-        const cells = row.map(val =>
-            val === null
-                ? `<td><span class="null-badge">NULL</span></td>`
-                : `<td>${escapeHtml(String(val))}</td>`
-        ).join('');
-        return `<tr class="${cls}">${cells}</tr>`;
-    }).join('');
-
-    return `<table class="sql-table"><thead><tr>${headers}</tr></thead><tbody>${rows}</tbody></table>`;
-}
-
-function renderCurrentStep() {
-    const wrap = document.getElementById('stepContent');
-    const indicator = document.getElementById('stepIndicator');
-    const prevBtn = document.getElementById('prevStepBtn');
-    const nextBtn = document.getElementById('nextStepBtn');
-
-    if (!currentSteps.length) {
-        indicator.textContent = "0 / 0";
-        wrap.innerHTML = `<p class="text-xs text-slate-500">No intermediate steps available.</p>`;
-        return;
-    }
-
-    const step = currentSteps[currentStepIdx];
-    indicator.textContent = `${currentStepIdx + 1} / ${currentSteps.length}`;
-    prevBtn.disabled = currentStepIdx === 0;
-    nextBtn.disabled = currentStepIdx === currentSteps.length - 1;
-
-    let previewHtml = '';
-    try {
-        const stepRes = activeDb.exec(step.preview_sql);
-        previewHtml = buildHtmlTable(stepRes[0]);
-    } catch (e) {
-        previewHtml = `<div class="p-2 text-xs text-rose-400 font-mono">Could not execute preview_sql: ${escapeHtml(e.message)}</div>`;
-    }
-
-    wrap.innerHTML = `
-        <div class="p-3 rounded-lg bg-slate-950 border border-slate-800 space-y-2">
-            <div class="flex items-center justify-between gap-2">
-                <h3 class="text-xs font-bold text-purple-300">${escapeHtml(step.step_title)}</h3>
-                <span class="px-2 py-0.5 text-[10px] font-mono bg-purple-950 text-purple-300 border border-purple-800 rounded">${escapeHtml(step.clause)}</span>
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SQL-to-Visual Sandbox & Debugger</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/sql-wasm.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen font-sans">
+    <div class="flex flex-col lg:flex-row lg:h-screen lg:overflow-hidden">
+        <!-- Left Sidebar: Input & Controls -->
+        <aside class="w-full lg:w-[38%] p-5 bg-slate-900 border-b lg:border-b-0 lg:border-r border-slate-800 overflow-y-auto flex flex-col gap-4">
+            <div class="flex items-center justify-between">
+                <div>
+                    <h1 class="text-xl font-bold text-emerald-400 tracking-tight">SQL Visual Sandbox</h1>
+                    <p class="text-xs text-slate-400">In-Browser SQLite WASM + Gemini AI Debugger</p>
+                </div>
+                <span class="px-2 py-1 text-[11px] font-mono bg-emerald-950 text-emerald-300 border border-emerald-800 rounded">Client-Side</span>
             </div>
-            <p class="text-xs text-slate-300">${escapeHtml(step.explanation)}</p>
-            <pre class="text-[11px] font-mono text-slate-400 bg-slate-900 p-2 rounded overflow-x-auto">${escapeHtml(step.preview_sql)}</pre>
-            <div class="overflow-x-auto pt-1">${previewHtml}</div>
-        </div>
-    `;
-}
 
-document.getElementById('prevStepBtn').addEventListener('click', () => {
-    if (currentStepIdx > 0) { currentStepIdx--; renderCurrentStep(); }
-});
-document.getElementById('nextStepBtn').addEventListener('click', () => {
-    if (currentStepIdx < currentSteps.length - 1) { currentStepIdx++; renderCurrentStep(); }
-});
+            <!-- API Key & Model Selector -->
+            <div class="p-3 bg-slate-950/70 rounded-lg border border-slate-800 space-y-2.5">
+                <div class="flex justify-between items-center">
+                    <label for="apiKey" class="text-xs font-semibold text-slate-300">Gemini API Key</label>
+                    <button type="button" id="toggleKeyBtn" class="text-[11px] text-sky-400 hover:underline">Show key</button>
+                </div>
+                <input type="password" id="apiKey" placeholder="Paste AIza... (Leave blank for Instant Presets)"
+                    class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded text-xs font-mono focus:outline-none focus:border-emerald-500">
+                <div class="flex items-center justify-between gap-2">
+                    <label for="modelSelect" class="text-[11px] text-slate-400">Model:</label>
+                    <select id="modelSelect" class="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono text-slate-200 focus:outline-none">
+                        <option value="gemini-3-flash-preview">gemini-3-flash-preview</option>
+                        <option value="gemini-3.1-flash-lite-preview">gemini-3.1-flash-lite-preview</option>
+                        <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+                    </select>
+                </div>
+            </div>
 
-document.getElementById('copyFixedBtn').addEventListener('click', (e) => {
-    const text = document.getElementById('fixedSqlCode').textContent;
-    navigator.clipboard.writeText(text);
-    e.target.textContent = "Copied!";
-    setTimeout(() => e.target.textContent = "Copy Fixed SQL", 1500);
-});
+            <!-- Preset Cases -->
+            <div>
+                <p class="text-xs font-semibold text-slate-300 mb-2">Instant Presets (Zero API Key Required):</p>
+                <div class="grid grid-cols-1 gap-1.5">
+                    <button type="button" onclick="loadPreset(1)" class="preset-btn text-left px-3 py-2 rounded bg-slate-800/80 hover:bg-slate-800 border border-slate-700 text-xs transition flex justify-between items-center">
+                        <span>1. Cartesian Fan-Out in Multi-Table LEFT JOIN</span>
+                        <span class="text-[10px] text-emerald-400 font-mono">Demo</span>
+                    </button>
+                    <button type="button" onclick="loadPreset(2)" class="preset-btn text-left px-3 py-2 rounded bg-slate-800/80 hover:bg-slate-800 border border-slate-700 text-xs transition flex justify-between items-center">
+                        <span>2. Three-Valued NULL Trap in NOT IN Subquery</span>
+                        <span class="text-[10px] text-emerald-400 font-mono">Demo</span>
+                    </button>
+                    <button type="button" onclick="loadPreset(3)" class="preset-btn text-left px-3 py-2 rounded bg-slate-800/80 hover:bg-slate-800 border border-slate-700 text-xs transition flex justify-between items-center">
+                        <span>3. Premature Filtering: WHERE vs. HAVING</span>
+                        <span class="text-[10px] text-emerald-400 font-mono">Demo</span>
+                    </button>
+                </div>
+            </div>
 
-function showError(msg) {
-    const box = document.getElementById('errorBox');
-    box.textContent = msg;
-    box.classList.remove('hidden');
-}
-function hideError() {
-    document.getElementById('errorBox').classList.add('hidden');
-}
-function escapeHtml(str) {
-    return str.replace(/[&<>"']/g, m => ({ '&': '&', '<': '<', '>': '>', '"': '"', "'": "'", }[m]));
-}
+            <!-- SQL Inputs -->
+            <div class="flex-1 flex flex-col gap-3">
+                <div>
+                    <label for="schemaSql" class="block text-xs font-semibold text-slate-300 mb-1">SQL Schema (CREATE TABLE...)</label>
+                    <textarea id="schemaSql" rows="5" class="w-full p-2.5 bg-slate-950 border border-slate-700 rounded font-mono text-xs text-sky-200 focus:outline-none focus:border-emerald-500" placeholder="CREATE TABLE users (id INT, name TEXT);"></textarea>
+                </div>
+                <div>
+                    <label for="buggySql" class="block text-xs font-semibold text-slate-300 mb-1">Buggy SQL Query</label>
+                    <textarea id="buggySql" rows="4" class="w-full p-2.5 bg-slate-950 border border-slate-700 rounded font-mono text-xs text-amber-200 focus:outline-none focus:border-emerald-500" placeholder="SELECT * FROM users..."></textarea>
+                </div>
+            </div>
+
+            <button type="button" id="runBtn" class="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 text-white font-semibold rounded-lg text-sm shadow-lg shadow-emerald-950/50 transition cursor-pointer">
+                Debug & Visualize Query
+            </button>
+        </aside>
+
+        <!-- Right Main Pane: Visual Debugger & Results -->
+        <main class="w-full lg:w-[62%] p-5 overflow-y-auto space-y-6" id="resultsPane">
+            <!-- Empty State -->
+            <div id="emptyState" class="h-full flex flex-col items-center justify-center text-center text-slate-500 py-16">
+                <p class="text-base font-medium text-slate-400">No Simulation Loaded</p>
+                <p class="text-xs mt-1 max-w-md">Select one of the 3 <b>Instant Presets</b> on the left for an immediate live SQLite demo, or paste your own schema, query, and Gemini API key.</p>
+            </div>
+
+            <!-- Error Alert -->
+            <div id="errorBox" class="hidden p-4 rounded-lg bg-rose-950/60 border border-rose-700 text-rose-200 text-xs font-mono whitespace-pre-wrap"></div>
+
+            <!-- Main Results Container -->
+            <div id="dashboard" class="hidden space-y-6">
+                <!-- 1. AI Diagnosis & Fixed SQL -->
+                <section class="p-4 rounded-xl bg-slate-900 border border-slate-800 space-y-3">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <h2 class="text-sm font-bold text-amber-400 uppercase tracking-wider">1. Logic Diagnosis & Fixed Query</h2>
+                        <div class="flex items-center gap-2">
+                            <button type="button" id="exportReportBtn" class="px-2.5 py-1 text-xs bg-sky-900/70 hover:bg-sky-800 rounded border border-sky-700 text-sky-200">Export Report (.md)</button>
+                            <button type="button" id="copyFixedBtn" class="px-2.5 py-1 text-xs bg-slate-800 hover:bg-slate-700 rounded border border-slate-600 text-slate-200">Copy Fixed SQL</button>
+                        </div>
+                    </div>
+                    <p id="diagnosisText" class="text-sm text-slate-200 leading-relaxed"></p>
+                    <pre id="fixedSqlCode" class="p-3 rounded bg-slate-950 border border-emerald-800/60 font-mono text-xs text-emerald-300 overflow-x-auto"></pre>
+                    <details class="text-xs text-slate-400">
+                        <summary class="cursor-pointer hover:text-slate-200 select-none">Inspect Adversarial Edge-Case Seed Data injected into SQLite</summary>
+                        <pre id="seedSqlCode" class="mt-2 p-3 rounded bg-slate-950 border border-slate-800 font-mono text-[11px] text-slate-300 overflow-x-auto"></pre>
+                    </details>
+                </section>
+
+                <!-- 2. Visual Execution Dataflow Graph (Mermaid.js) -->
+                <section class="p-4 rounded-xl bg-slate-900 border border-slate-800 space-y-3">
+                    <div class="flex items-center justify-between">
+                        <h2 class="text-sm font-bold text-cyan-400 uppercase tracking-wider">2. Query Execution Dataflow Graph</h2>
+                        <span class="text-[11px] text-slate-400">Live Row-Count Pipeline</span>
+                    </div>
+                    <div id="mermaidContainer" class="p-3 rounded-lg bg-slate-950 border border-slate-800 overflow-x-auto flex justify-center min-h-[110px]"></div>
+                </section>
+
+                <!-- 3. Side-by-Side Execution Diff -->
+                <section class="space-y-3">
+                    <div class="flex items-center justify-between">
+                        <h2 class="text-sm font-bold text-sky-400 uppercase tracking-wider">3. Side-by-Side Execution Diff (SQLite WASM)</h2>
+                        <span class="text-[11px] text-slate-400">Red: Erroneous/Extra Rows | Green: Expected Rows</span>
+                    </div>
+                    <div class="grid grid-cols-1 xl:grid-cols-2 gap-4">
+                        <div class="p-3 rounded-xl bg-slate-900 border border-rose-900/50">
+                            <div class="flex justify-between items-center mb-2">
+                                <span class="text-xs font-bold text-rose-400">Original Query Output (Buggy)</span>
+                                <span id="origRowCount" class="text-[11px] font-mono text-slate-400">0 rows</span>
+                            </div>
+                            <div id="origTableWrap" class="overflow-x-auto"></div>
+                        </div>
+                        <div class="p-3 rounded-xl bg-slate-900 border border-emerald-900/50">
+                            <div class="flex justify-between items-center mb-2">
+                                <span class="text-xs font-bold text-emerald-400">Fixed Query Output (Verified)</span>
+                                <span id="fixedRowCount" class="text-[11px] font-mono text-slate-400">0 rows</span>
+                            </div>
+                            <div id="fixedTableWrap" class="overflow-x-auto"></div>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- 4. Interactive Step-by-Step Stepper -->
+                <section class="p-4 rounded-xl bg-slate-900 border border-slate-800 space-y-4">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <h2 class="text-sm font-bold text-purple-400 uppercase tracking-wider">4. Step-by-Step Intermediate Transformations</h2>
+                        <div class="flex items-center gap-2">
+                            <button type="button" id="prevStepBtn" class="px-3 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs font-medium">← Prev Step</button>
+                            <span id="stepIndicator" class="text-xs font-mono text-slate-300 px-2">1 / 1</span>
+                            <button type="button" id="nextStepBtn" class="px-3 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs font-medium">Next Step →</button>
+                        </div>
+                    </div>
+                    <div id="stepContent" class="space-y-3"></div>
+                </section>
+            </div>
+        </main>
+    </div>
+
+    <script src="app.js"></script>
+</body>
+</html>
