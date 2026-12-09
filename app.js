@@ -223,16 +223,26 @@ async function executePipeline(schema, buggy, aiData) {
         activeDb.run(schema);
         activeDb.run(aiData.seed_sql);
 
-        // 2. Execute both original and fixed queries
-        const origRes = activeDb.exec(buggy);
-        const fixedRes = activeDb.exec(aiData.fixed_sql);
+        // 2. Execute original query safely (catch syntax/window errors without blocking dashboard)
+        let origObj = null;
+        let origError = null;
+        try {
+            const origRes = activeDb.exec(buggy);
+            origObj = origRes[0] || null;
+        } catch (e) {
+            origError = e.message;
+        }
 
-        const origCount = origRes[0]?.values?.length || 0;
-        const fixedCount = fixedRes[0]?.values?.length || 0;
+        // 3. Execute verified fixed query
+        const fixedRes = activeDb.exec(aiData.fixed_sql);
+        const fixedObj = fixedRes[0] || null;
+
+        const origCount = origError ? 'ERR' : (origObj?.values?.length || 0);
+        const fixedCount = fixedObj?.values?.length || 0;
 
         lastRunSnapshot = { schema, buggy, aiData, origCount, fixedCount };
 
-        // 3. Render Dashboard UI
+        // 4. Render Dashboard UI
         document.getElementById('emptyState').classList.add('hidden');
         document.getElementById('dashboard').classList.remove('hidden');
 
@@ -240,21 +250,20 @@ async function executePipeline(schema, buggy, aiData) {
         document.getElementById('fixedSqlCode').textContent = aiData.fixed_sql;
         document.getElementById('seedSqlCode').textContent = aiData.seed_sql;
 
-        // 4. Render Mermaid Dataflow Graph
+        // 5. Render Mermaid Dataflow Graph
         await renderMermaidFlow(aiData.execution_steps || [], origCount, fixedCount);
 
-        // 5. Render Side-by-Side Diff Tables
-        renderDiffTables(origRes[0], fixedRes[0]);
+        // 6. Render Side-by-Side Diff Tables
+        renderDiffTables(origObj, fixedObj, origError);
 
-        // 6. Initialize Stepper
+        // 7. Initialize Stepper
         currentSteps = aiData.execution_steps || [];
         currentStepIdx = 0;
         renderCurrentStep();
     } catch (sqlErr) {
-        showError("SQLite WASM Execution Error:\n" + sqlErr.message + "\n\n(Tip: Ensure your Schema and Query use valid SQLite syntax.)");
+        showError("SQLite WASM Setup Error:\n" + sqlErr.message + "\n\n(Tip: Ensure your Schema uses valid SQLite syntax.)");
     }
 }
-
 async function renderMermaidFlow(steps, origCount, fixedCount) {
     const container = document.getElementById('mermaidContainer');
     if (!window.mermaid) {
@@ -297,7 +306,7 @@ async function renderMermaidFlow(steps, origCount, fixedCount) {
     }
 }
 
-function renderDiffTables(origObj, fixedObj) {
+function renderDiffTables(origObj, fixedObj, origError = null) {
     const fixedRowStrings = new Set(
         (fixedObj?.values || []).map(row => JSON.stringify(row))
     );
@@ -305,17 +314,24 @@ function renderDiffTables(origObj, fixedObj) {
         (origObj?.values || []).map(row => JSON.stringify(row))
     );
 
-    document.getElementById('origRowCount').textContent = `${origObj?.values?.length || 0} rows`;
+    document.getElementById('origRowCount').textContent = origError
+        ? 'Syntax / Runtime Error'
+        : `${origObj?.values?.length || 0} rows`;
     document.getElementById('fixedRowCount').textContent = `${fixedObj?.values?.length || 0} rows`;
 
-    document.getElementById('origTableWrap').innerHTML = buildHtmlTable(origObj, row =>
-        !fixedRowStrings.has(JSON.stringify(row)) ? 'row-diff-bad' : ''
-    );
+    if (origError) {
+        document.getElementById('origTableWrap').innerHTML =
+            `<div class="p-3 text-xs text-rose-300 font-mono bg-rose-950/60 rounded border border-rose-800">SQLite Execution Error:<br/>${escapeHtml(origError)}</div>`;
+    } else {
+        document.getElementById('origTableWrap').innerHTML = buildHtmlTable(origObj, row =>
+            !fixedRowStrings.has(JSON.stringify(row)) ? 'row-diff-bad' : ''
+        );
+    }
+
     document.getElementById('fixedTableWrap').innerHTML = buildHtmlTable(fixedObj, row =>
-        !origRowStrings.has(JSON.stringify(row)) ? 'row-diff-good' : ''
+        (origError || !origRowStrings.has(JSON.stringify(row))) ? 'row-diff-good' : ''
     );
 }
-
 function buildHtmlTable(resObj, rowClassFn = () => '') {
     if (!resObj || !resObj.columns) {
         return `<div class="p-3 text-xs text-slate-500 italic bg-slate-950 rounded border border-slate-800">Query returned 0 rows (Empty Result Set).</div>`;
